@@ -1,0 +1,80 @@
+# AI 流式响应可靠传输示例
+
+这是一段用于 `ai-stream-proxy` 的 Markdown 流式响应示例。服务端会把本文本切分为多个 chunk，通过 TCP 中间层代理逐段发送；客户端则在收到片段后逐步显示内容，并用最终 `sha256` 校验完整性。
+
+## 为什么需要中间层可靠协议
+
+AI 客户端常见的流式输出看起来像“文字一点点出现”，但真实系统里至少有三层状态：
+
+1. **网络层已送达**：TCP 保证连接内字节按序到达。
+2. **客户端已看到**：应用程序已经解析到某个事件序号。
+3. **客户端已提交**：文本已经写入 UI、日志、数据库或上下文缓存。
+
+传统流式接口通常能表达“事件序号”，但不一定知道客户端是否已经安全提交。因此，本项目在 `optimized` 模式中加入 `Ack` 和 `committed_seq`，让代理能够按客户端已提交位置进行恢复。
+
+## 三种模式对比
+
+| 模式 | 关键机制 | 断线后的表现 |
+|---|---|---|
+| `baseline` | 裸流式 Delta | 容易失败、重复或丢尾 |
+| `responses_like` | `response_created` + `sequence_number` + `Resume` | 能模拟传统 Responses SDK 风格恢复 |
+| `optimized` | `seq` + `Ack` + `committed_seq` + replay log | 以客户端已提交位置恢复，最终一致性更强 |
+
+## 图片生成应用场景
+
+图片生成应用也会遇到流式响应问题。例如一个客户端提交提示词：
+
+```text
+请基于参考图生成一张更适合作为社交头像的插画，保留人物主体轮廓，背景改为浅色舞台灯光。
+```
+
+服务端可能会流式返回这些事件：
+
+```json
+{"stage":"queued","message":"任务已进入生成队列"}
+{"stage":"planning","message":"正在分析参考图和提示词"}
+{"stage":"rendering","progress":0.35,"message":"正在生成草图"}
+{"stage":"rendering","progress":0.72,"message":"正在细化线条和色彩"}
+{"stage":"completed","image_url":"assets/bocchi.png"}
+```
+
+参考图片如下：
+
+![示例图片](assets/bocchi.png)
+
+在这种场景中，如果连接在 `progress=0.72` 附近断开，客户端需要知道：
+
+- 最后安全显示到哪个进度事件。
+- 是否需要重新请求整个任务。
+- 是否可以从某个 `sequence_number` 继续读取。
+- 最终图片 URL 或二进制结果是否与服务端权威结果一致。
+
+`responses_like` 模式适合说明“有序号后可以恢复读取”；`optimized` 模式进一步说明“客户端确认提交后再推进恢复位置”。这就是本项目要比较的核心差异。
+
+## 中间层代理/网络仿真网关
+
+本实验中的 proxy 可以模拟真实网关行为：
+
+- 固定延迟和随机抖动。
+- 缓冲后批量下发。
+- 带宽限制。
+- 指定序号后断开连接。
+- 空闲超时。
+- TCP 拆包、粘包。
+- 重复事件。
+
+这些故障不会改变 TCP 的基本可靠性，但会暴露应用层流式协议的恢复能力和最终一致性问题。
+
+## 实验观察指标
+
+双栏 Web demo 会重点展示：
+
+- `TTFT`：首个片段到达时间。
+- `total_time_ms`：完整响应耗时。
+- `duplicate_count`：重复事件数量。
+- `lost_count`：缺失事件数量。
+- `reconnect_count`：重连次数。
+- `resume_success`：恢复是否成功。
+- `final_match`：客户端最终文本是否与服务端最终哈希一致。
+
+当你把左栏设为 `responses_like`、右栏设为 `optimized`，并把 `disconnect_after_seq` 设置为 `8` 时，可以观察两者都能恢复；区别在于 `optimized` 的恢复位置来自客户端已提交的 `committed_seq`，语义更严格。

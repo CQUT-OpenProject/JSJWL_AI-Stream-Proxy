@@ -1,0 +1,482 @@
+\documentclass[UTF8,a4paper,zihao=-4,fontset=macnew]{ctexart}
+
+\usepackage[margin=2.54cm]{geometry}
+\usepackage{xurl}
+\usepackage{indentfirst}
+\usepackage{setspace}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{makecell}
+\usepackage{placeins}
+\usepackage{lmodern}
+
+
+\setmainfont{Times New Roman}
+\setsansfont{Arial}
+\setmonofont{Menlo}[Scale=MatchLowercase]
+
+\ctexset{
+  section = {
+    format = \heiti\zihao{4}\bfseries,
+    beforeskip = 1.0ex,
+    afterskip = 1.0ex
+  },
+  subsection = {
+    format = \heiti\zihao{-4}\bfseries,
+    beforeskip = 0.8ex,
+    afterskip = 0.8ex
+  }
+}
+
+\floatname{algorithm}{算法}
+\renewcommand{\algorithmicrequire}{\textbf{输入：}}
+\renewcommand{\algorithmicensure}{\textbf{输出：}}
+
+\hypersetup{hidelinks}
+\urlstyle{same}
+\emergencystretch=2em
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0pt}
+\setstretch{1.5}
+\renewcommand{\arraystretch}{1.18}
+
+\captionsetup[table]{name=表, labelsep=quad}
+
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}{>{\centering\arraybackslash}p{2.2cm}}
+
+\newcommand{\ood}{\makecell[l]{commit\_gap\\\_disconnect}}
+\usepackage[backend=biber,style=gb7714-2015,gbnamefmt=lowercase]{biblatex}
+\addbibresource{references.bib}
+
+\renewcommand*{\bibfont}{\small}
+\title{\heiti\bfseries 面向 AI 流式响应提交恢复的 ACK 续传机制\\设计与初步评估}
+\author{GitHub: \href{https://github.com/uednd}{\texttt{@ue-dnd}}}
+\date{}
+
+\begin{document}
+\pagestyle{plain}
+
+\maketitle
+
+\begin{abstract}
+大型语言模型客户端通常采用流式响应，使用户能够在完整结果生成前接收文本增量、工具调用状态和完成事件。OpenAI Responses API 已支持基于 Server-Sent Events（SSE）的流式输出，并在 background mode 中提供基于 \texttt{sequence\_number} 与 \texttt{starting\_after} 的续传入口。这表明现有接口在协议设计上已具备基于事件序号的恢复通道。恢复结果仍取决于客户端选择的恢复点：最大已见序号代表客户端已经观察到的最高事件序号，连续提交序号则指代已经进入可恢复状态的连续前缀边界。两者在单连接顺序交付且接收即提交的客户端中通常相同；在异步持久化、状态 reducer、多消费者处理管线或收到后尚未稳定提交即断线的场景中可能分离。
+
+本文设计并实现 AI-Stream-Proxy 原型系统，在模拟 AI 服务端和客户端之间加入代理层，将流式事件封装为带序号的消息，并通过 ACK、连续提交序号、重放缓存和重复抑制机制改进续传恢复点。本文设置 baseline、responses\_like 和 optimized 三种模式，并在六类故障条件下进行评估：normal 表示无故障基线，buffering 表示延迟缓冲，disconnect、idle\_timeout、split\_merge 和 commit\_gap\_disconnect 分别模拟顺序断线、空闲超时、拆包合包与重复事件，以及应用层提交缺口后断线。每个“场景—模式”组合重复运行 40 次，共得到 720 条基准测试样本。结果显示，baseline 在断线、空闲超时和提交缺口后断线场景下无法保持最终内容一致；responses\_like 可处理顺序断线和空闲超时，但在提交缺口后断线场景中因最大已见序号越过未稳定提交的事件而失败；optimized 在全部场景中均保持最终内容一致，但代价是每条数据事件后都需要发送一条 ACK 控制报文。实验还显示，ACK 回执等待时间会受到下游发送队列、缓冲、重连和客户端读取节奏影响，不能将其归因为底层网络 RTT。在模拟流式响应与确定性故障注入条件下的实验结果表明：基于连续提交序号的 ACK 续传机制能够弥补恢复点选择中的一项缺陷——仅依赖最大已见序号进行 cursor 续传时，恢复位置可能越过尚未稳定提交的前缀。该结论主要适用于客户端接收状态与稳定提交状态可能分离的异常场景，尚不能直接推及真实公网、多客户端并发和生产级代理缓存环境。
+
+\end{abstract}
+
+\noindent\textbf{关键词：}AI 流式响应；ACK；连续提交序号；续传机制；SSE；Responses API
+
+\clearpage
+\section{引言}
+
+AI 客户端为降低长响应带来的等待时间，通常采用流式输出。服务端在生成过程中连续发送事件，客户端接收后立即展示文本增量或更新工具调用状态。OpenAI Responses API 的 streaming guide 明确将流式响应建立在 server-sent events 之上，Responses API 参考文档中的事件对象也包含事件类型与 \texttt{sequence\_number} 等字段\cite{openaiStreamingResponses,openaiStreamingEvents}。Anthropic Messages API 同样通过 SSE 保持 HTTP 连接，并在客户端侧累积事件形成完整 message\cite{anthropicStreamingMessages}。这类接口使 AI 响应不再表现为一次性文本下载，而是表现为一段具有顺序关系的事件流。
+
+流式事件的断线恢复不能只等同于重新请求完整响应。AI 响应生成时间较长，工具调用也可能改变服务端状态，直接重试会造成额外成本和不一致风险。OpenAI background mode 已给出更接近事件流语义的恢复方式：客户端在接收事件时保存 \texttt{sequence\_number}，连接中断后通过 \texttt{starting\_after} 从指定 cursor 之后继续接收事件\cite{openaiBackgroundMode}。这一机制为流式续传提供了接口基础，同时也使恢复点选择成为影响传输正确性的关键因素。
+
+极简客户端收到文本增量后可能立即追加到内存字符串并同步渲染。此时，最大已见序号与连续提交序号通常近似相同，额外 ACK 机制带来的可靠性收益有限。然而实际 AI 应用中的流式事件并不一定只驱动屏幕文本追加，还可能同时触发会话持久化、状态 reducer 更新、工具调用状态合并、本地缓存写入、审计日志记录和多消费者分发。此时，网络读取层已经观察到某个事件，并不等于该事件及其前置事件已经全部进入可恢复的稳定状态。一旦连接在异常时刻断开，若客户端以最大已见序号作为续传起点，便可能越过尚未稳定提交的连续前缀缺口——这正是接收状态与稳定提交状态发生分离时的恢复点选择问题，而非替代 TCP 或 HTTP/3 单流本身提供的有序交付能力。
+
+本文将客户端已经观察到的最高事件序号称为最大已见序号（\texttt{last\_seen\_seq}），已经连续提交到本地状态的最高事件序号称为连续提交序号（\texttt{committed\_seq}）。ACK 的作用限定在该问题范围内：客户端在接收事件后向代理层报告当前连续提交进度，代理层据此选择重放起点。研究边界限定于流式响应代理层中的恢复点选择机制，大语言模型的生成质量、服务端的并发调度策略以及生产级商业架构的完整性设计均不在讨论范围之列。
+
+基于上述定义，AI-Stream-Proxy 系统对续传恢复点选择问题进行了实现与研究。具体而言，首先区分最大已见序号与连续提交序号，说明二者在提交缺口、重复和断线场景中的差异；随后在代理层记录基于 ACK 的连续提交进度，使重连后的事件重放从客户端稳定提交前缀之后开始；最后设置六类故障场景，对比 baseline、responses\_like 和 optimized 在内容一致性、事件丢失、事件重复及 ACK 开销上的表现。
+
+\section{相关工作与研究缺口}
+
+AI 流式响应、实时通信恢复机制和流处理容错机制都涉及事件顺序、恢复位置和状态一致性问题。现有工程实现已经提供了事件流传输、连接恢复、offset 续传和状态检查点等机制，但这些机制并未直接回答本文关注的核心问题：当客户端已经观察到某个较高序号事件，却尚未连续提交其前置事件时，续传恢复点应当依据最大已见序号，还是依据连续提交序号。
+
+\subsection{AI 流式响应接口}
+
+OpenAI Responses API 和 Anthropic Messages API 均采用基于事件流的响应方式。OpenAI 的 streaming guide 将流式响应建立在 server-sent events 之上，Responses API 的流式事件对象包含事件类型和 \texttt{sequence\_number} 等字段\cite{openaiStreamingResponses,openaiStreamingEvents}。Anthropic Messages API 也通过 SSE 发送 message delta、content block delta 和完成事件，客户端需要累积多个事件才能形成完整 message\cite{anthropicStreamingMessages}。上述接口设计表明，大语言模型响应已由传统的单次文本传输演化为具备严格时序相关性的事件序列。
+
+OpenAI background mode 进一步提供了基于 \texttt{starting\_after} 的恢复方式，客户端可以保存事件序号，并在连接中断后从指定位置继续接收事件\cite{openaiBackgroundMode}。这一机制为 AI 流式响应恢复提供了接口基础，但恢复正确性仍取决于客户端选择何种序号作为 cursor。若客户端盲目采用最大已见序号作续传标识，该序号仅代表事件曾到达客户端，无法保证该序号之前的所有前置事件均已稳定写入最终状态。
+
+\subsection{实时通信中的恢复机制}
+
+SSE 是浏览器和服务端之间传输单向事件流的标准机制，HTML Standard 将其定义为服务端持续推送事件、客户端通过事件源接收消息的接口\cite{whatwgSse}。SSE 适合 AI 文本增量这类服务端到客户端的持续输出，但其标准能力主要覆盖事件传输本身，不提供应用层 ACK，也不规定客户端本地状态何时视为已经提交。
+
+通用实时通信框架则更重视连接保活、缓冲和断线恢复。SignalR 提供 keep-alive、client timeout 和缓冲容量等配置项，用于维持长连接并检测连接失效\cite{microsoftSignalrConfiguration}。Socket.IO 将消息交付保证区分为默认的至多一次和基于 offset 的更强恢复方式\cite{socketioDeliveryGuarantees}。RSocket 协议提供 request、resume、fragmentation 和 backpressure 等机制，用于更复杂的双向流控制\cite{rsocketProtocol}。这些框架表明，ACK、offset、重放和去重都是成熟的实时通信设计元素。
+
+上述机制与本文问题有关，但关注层次不同。SignalR 主要解决连接生命周期管理，Socket.IO 的 offset 更接近消息位置恢复，RSocket 则提供更完整但也更复杂的协议级恢复能力。本文无意替代现有的通用通信框架，而是将研究边界收敛于 AI 流式响应的代理控制层，聚焦于一个更为专精的系统设计问题：客户端上报的恢复位置是否能够真实代表其本地状态的稳定提交进度。
+
+\subsection{流处理系统中的提交语义}
+
+分布式流处理系统普遍区分事件被观察到的位置与状态被持久化提交的位置。MillWheel 通过持久化状态、检查点（checkpoint）和低水位线机制，实现了大规模流处理下的容错执行\cite{akidauMillwheel}。本文并不认为普通 AI 客户端具有 MillWheel 等分布式流处理系统的完整执行模型，而是借鉴其中一个更基本的状态区分思想：事件已经被系统观察到，并不必然意味着该事件对应的状态已经进入可恢复的稳定状态。
+
+Vercel AI SDK UI 中的 resume streams 功能表明，大语言模型交互应用已开始在应用层探索响应流恢复机制\cite{vercelResumeStreams}。然而，此类应用层恢复通常侧重于会话级响应的连续性输出，而较少讨论客户端接收状态与稳定提交状态分离时恢复点如何选择。本文将连续提交前缀作为 AI 流式客户端的一种恢复边界建模方式，使用 ACK 报告连续提交进度，并通过实验比较其与最大已见序号续传的差别。该建模主要适用于存在异步持久化、状态恢复、多事件类型合并或多消费者处理管线的客户端，而不主张所有简单文本渲染客户端都必须引入该机制。
+
+\begin{table}[htbp]
+\centering
+\caption{相关协议与状态恢复机制的技术特征对比}
+\label{tab:mechanism-comparison}
+\footnotesize
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{2.4cm}}
+\toprule
+\textbf{机制或系统} & \textbf{协议控制层} & \textbf{反馈控制级别} & \textbf{缓存与重放位置} & \textbf{断线续传基准点} & \textbf{网络异构容错能力} \\
+\midrule
+OpenAI Background Mode & 应用层 & 客户端游标汇报 & 内存重放队列 & 最大已见序号 ($last\_seen\_seq$) & 恢复正确性取决于客户端 cursor 选择 \\
+Anthropic Streaming & 应用层 & 无反馈控制 & 无重放缓存 & 无（不提供续传） & 未提供事件级续传入口 \\
+SignalR \cite{microsoftSignalrConfiguration} & 传输/会话层 & 传输层生存期确认 & 环形缓冲区 & 传输层消息偏移量 ($offset$) & 仅支持物理连接保活 \\
+Socket.IO \cite{socketioDeliveryGuarantees} & 会话/应用层 & 传输层 Ack & 内存重放队列 & 传输层消息偏移量 ($offset$) & 缺乏应用层提交状态保证 \\
+MillWheel \cite{akidauMillwheel} & 分布式计算层 & 持久化低水位线 ACK & 分布式持久化日志 & 状态提交位置 ($committed\_seq$) & 高并发分布式流容错 \\
+Vercel AI SDK \cite{vercelResumeStreams} & 应用层 & 会话生命周期控制 & 浏览器本地存储 & 前端会话 ID & 仅限于会话重新关联 \\
+\midrule
+\textbf{AI-Stream-Proxy（本文）} & \textbf{应用代理层} & \textbf{应用层状态提交 ACK} & \textbf{代理层 ReplayStore} & \textbf{连续提交序号 ($committed\_seq$)} & \textbf{支持应用层提交缺口与断线恢复} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+表~\ref{tab:mechanism-comparison} 从协议控制层、反馈控制级别、缓存与重放位置、断线续传基准点和网络异构容错能力五个维度对比了各机制的差异。现有 AI 流式接口已提供事件级序号，通用实时通信框架已具备恢复机制，流处理系统已强调提交语义，但三者在客户端提交状态与接收状态可能分离的场景中仍缺乏统一的续传恢复点定义。本文将连续提交序号设为恢复基准，并在代理层引入应用层状态提交 ACK。该设计把恢复位置绑定到客户端稳定提交进度，而不是传输层偏移量或前端会话 ID。
+
+\section{问题定义}
+
+根据上一节的分析，本文将恢复点选择问题抽象为事件观察位置与稳定提交位置之间的差异。设一个 AI 响应流由事件序列 $E=\{e_1,e_2,\ldots,e_n\}$ 组成，每个事件具有严格递增的序号 $seq(e_i)=i$。客户端的网络读取层或事件分发层可能已经观察到某个事件，但该事件是否已经进入最终输出状态、可恢复 UI 状态或本地持久化状态，取决于客户端的提交模型。本文将"提交"定义为事件已经进入客户端在重连或进程恢复后仍可依赖的稳定状态。
+
+最大已见序号定义为：
+\[
+last\_seen\_seq=\max\{seq(e)\mid e\text{ 已被客户端读取层或事件分发层观察到}\}.
+\]
+连续提交序号定义为：
+\[
+committed\_seq=\max\{k\mid e_1,e_2,\ldots,e_k\text{ 均已进入稳定提交状态}\}.
+\]
+二者满足 $committed\_seq\leq last\_seen\_seq$，在单连接顺序交付且接收即提交的客户端中通常相等。需要说明的是，本文中的"已观察"与"已提交"不用于描述 TCP 字节流交付顺序。TCP 在单条连接上保证应用层读取到的字节流有序；HTTP/3/QUIC 的单个 stream 也提供按流有序的字节流抽象。因此，本文不假设客户端应用层会在同一个响应体中因底层网络乱序而先读取到 $e_5$ 却缺失 $e_4$。本文关注的是应用层事件处理状态：客户端处理管线可能已经观察到较高序号事件，但较低序号事件尚未完成稳定提交，导致 $last\_seen\_seq$ 高于 $committed\_seq$。
+
+这种分离可能来自异步持久化、状态 reducer、工具调用状态合并、多消费者处理管线或收到事件后尚未写入本地恢复状态即发生断线。例如，客户端已经观察到 $e_5$，但 $e_4$ 尚未进入连续提交前缀，此时 $last\_seen\_seq=5$，$committed\_seq=3$。若将续传起点设为 $5$，系统可能跳过尚未稳定提交的 $e_4$；若将续传起点设为 $3$，则 $e_4$ 及其后续事件可以重新进入提交流程，已提交或重复观察到的事件由去重机制处理。
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{提交缺口后断线场景中的恢复点差异}
+\label{tab:resume-point-difference}
+\begin{tabularx}{\textwidth}{c Y c c Y}
+\toprule
+步骤 & 客户端事件状态 & \makecell{last\_seen\\\_seq} & \makecell{committed\\\_seq} & 续传影响 \\
+\midrule
+1 & 客户端依次观察并提交 $e_1,e_2,e_3$ & 3 & 3 & 两种恢复点相同 \\
+2 & 客户端处理管线已经观察到 $e_5$，但 $e_4$ 尚未进入稳定提交状态 & 5 & 3 & 最大已见序号越过提交缺口，连续提交序号停留在缺口前 \\
+3 & 连接在 $e_4$ 稳定提交前断开 & 5 & 3 & 使用 \texttt{last\_seen\_seq} 续传会从 $e_5$ 之后开始，可能跳过未提交的 $e_4$ \\
+4 & optimized 使用 \texttt{committed\_seq} 作为恢复点 & 5 & 3 & 代理从 $e_3$ 之后重放，$e_4$ 可重新进入提交流程，$e_5$ 的重复由去重集合过滤 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+表~\ref{tab:resume-point-difference} 给出了本文实验中 commit\_gap\_disconnect 场景的抽象过程。该过程并不表示 TCP 或 HTTP/3 单流向应用层乱序交付字节，而是表示客户端接收进度与稳定提交进度发生分离。responses\_like 与 optimized 的差异并不来自是否能够重连，而来自重连后选择最大已见序号还是连续提交序号作为恢复点。
+
+本文重点评估三类异常结果：最终输出缺少预期序号时记为事件丢失；同一序号因代理重放、故障注入或重连后重复观察而多次进入客户端处理流程时记为事件重复；客户端未收到结束标记、最终哈希无法匹配时记为未完成。正确性由 \texttt{final\_match} 判断，取值为真表示最终内容与服务端预期内容完全一致。
+
+\FloatBarrier
+\section{ACK 续传机制设计}
+
+ACK 消息包含四个核心字段：流标识 \texttt{stream\_id}、ACK 编号 \texttt{ack\_id}、刚到达事件序号 \texttt{ack\_seq} 和连续提交序号 \texttt{committed\_seq}。\texttt{ack\_seq} 记录接收事实，\texttt{committed\_seq} 记录状态事实。代理层接收 ACK 后保存最新连续提交进度，并在重连时将客户端上报值与代理已确认值共同用于选择重放起点。代理层收到 ACK 后直接生成 AckReceipt 并返回客户端；AckReceipt 不由模拟服务端生成，也不进入 ReplayStore，其作用是确认代理层已经观察到客户端提交进度，并为实验统计提供 ACK 回执等待时间。
+
+AI-Stream-Proxy 由模拟 AI 服务端、代理层和客户端三部分组成。模拟服务端从固定文本文件读取内容，并按照固定块大小与时间间隔生成流式事件。代理层部署于模拟服务端与客户端之间，用于实现故障注入、流式事件缓存、ACK 状态维护以及重连后的消息重放。客户端消费事件，维护最大已见序号、连续提交序号、待提交缓存、去重集合和最终输出。三者之间使用 TCP 连接传输 JSON Lines 消息，每行对应一个 JSON 对象。
+
+本文机制依赖四类状态变量。客户端维护最大已见序号 \texttt{last\_seen\_seq}、连续提交序号 \texttt{committed\_seq}、待提交缓存 \texttt{pending} 和已提交序号集合 \texttt{delivered}。代理层维护重放缓存 \texttt{ReplayStore} 和已确认连续提交序号 \texttt{proxy\_committed\_seq}。\texttt{last\_seen\_seq} 记录接收事实，\texttt{committed\_seq} 记录客户端本地状态事实，\texttt{proxy\_committed\_seq} 记录代理层已经收到并确认的客户端提交事实。
+
+系统消息分为会话、数据、确认和恢复四类。\texttt{Start} 用于创建流式会话；\texttt{Delta} 和 \texttt{ResponsesLikeDelta} 携带文本增量；\texttt{Ack} 与 \texttt{AckReceipt} 分别承担提交进度上报和回执计时；\texttt{Resume} 在重连时声明续传位置；\texttt{Done} 表示输出结束，并携带最终内容校验信息。
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{系统消息类型与语义}
+\label{tab:message-types}
+\begin{tabularx}{\textwidth}{p{0.22\textwidth} p{0.28\textwidth} Y}
+\toprule
+消息类型 & 主要字段 & 语义 \\
+\midrule
+\texttt{Start} & \makecell[l]{\texttt{stream\_id}} & 创建新的流式会话。 \\
+\texttt{Delta} & \makecell[l]{\texttt{stream\_id},\\\texttt{seq},\\\texttt{content}} & optimized 模式下的数据事件，携带代理层分配的连续序号。 \\
+\texttt{ResponsesLikeDelta} & \makecell[l]{\texttt{stream\_id},\\\texttt{sequence\_number},\\\texttt{content}} & responses\_like 模式下的数据事件，模拟基于最大已见序号的 cursor 续传。 \\
+\texttt{Ack} & \makecell[l]{\texttt{stream\_id},\\\texttt{ack\_id},\\\texttt{ack\_seq},\\\texttt{committed\_seq}} & 客户端向代理报告接收事件序号和连续提交进度。 \\
+\texttt{AckReceipt} & \makecell[l]{\texttt{stream\_id},\\\texttt{ack\_id},\\\texttt{ack\_seq},\\\texttt{committed\_seq}} & 代理层收到 ACK 后返回的控制回执，用于统计 ACK 回执等待时间。 \\
+\texttt{Resume} & \makecell[l]{\texttt{stream\_id},\\\texttt{after\_seq},\\\texttt{committed\_seq}} & 客户端重连时声明续传位置和本地提交进度。 \\
+\texttt{Done} & \makecell[l]{\texttt{stream\_id},\\\texttt{seq},\\\texttt{final\_hash}} & 表示服务端完成输出，并提供最终内容校验信息。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{三种实验模式的恢复策略}
+\begin{tabularx}{\textwidth}{p{0.18\textwidth} p{0.28\textwidth} p{0.10\textwidth} Y}
+\toprule
+模式 & 序号机制 & ACK & 续传依据 \\
+\midrule
+baseline & 无事件级恢复序号 & 无 & 连接中断后终止本次流式传输 \\
+responses\_like & \texttt{sequence\_number} & 无 & 使用客户端最大已见序号 \texttt{last\_seen\_seq} \\
+optimized & \makecell[l]{seq 与\\\texttt{committed\_seq}} & 有 & 使用连续提交序号，并受代理已确认提交进度约束 \\
+\bottomrule
+\end{tabularx}
+\label{tab:mode}
+\end{table}
+
+代理层维护每个流的 \texttt{ReplayStore}。服务端发出的每条可重放消息都会按序号写入缓存，\texttt{Done} 消息也被记录为完成事件。客户端重连后发送 \texttt{Resume(after\_seq, committed\_seq)}。responses\_like 模式使用 \texttt{after\_seq=last\_seen\_seq}；optimized 模式使用 \texttt{after\_seq=committed\_seq}。代理层在 optimized 模式下进一步取客户端上报的 \texttt{committed\_seq} 与代理已收到 ACK 中的 \texttt{committed\_seq} 的较小值作为重放起点，避免客户端错误上报或未被代理确认的提交进度造成跳跃。
+
+\begin{algorithm}[htbp]
+\caption{代理层重连恢复点选择与事件重放}
+\label{alg:proxy-resume}
+\begin{algorithmic}[1]
+\Require 重连请求 $\mathit{Resume}(\mathit{stream\_id},\mathit{after\_seq},\mathit{client\_committed\_seq})$
+\Require 模式 $mode$
+\Require 代理已确认提交进度 $\mathit{proxy\_committed\_seq}$
+\Require 重放缓存 $\mathit{ReplayStore}$
+\Ensure 从安全恢复点之后重放事件
+\If{$mode = baseline$}
+    \State 终止当前流式传输
+\ElsIf{$mode = responses\_like$}
+    \State $resume\_from \gets after\_seq$
+\ElsIf{$mode = optimized$}
+    \State $safe\_committed \gets \min(\mathit{client\_committed\_seq}, \mathit{proxy\_committed\_seq})$
+    \State $resume\_from \gets safe\_committed$
+\EndIf
+\ForAll{$m \in ReplayStore[stream\_id]$ 且 $seq(m) > resume\_from$}
+    \State 将 $m$ 重新发送给客户端
+\EndFor
+\State 继续转发服务端后续事件
+\end{algorithmic}
+\end{algorithm}
+
+客户端在 optimized 模式下不会把"已观察事件"直接等同于"已提交事件"。事件被读取或分发后先进入待提交缓存 pending，客户端只从 \texttt{committed\_seq+1} 开始连续取出可提交事件。当前置事件尚未完成稳定提交时，较高序号事件只能被暂存于 pending 中，不推进 \texttt{committed\_seq}。每次事件处理后，客户端发送 ACK，ACK 中的 \texttt{committed\_seq} 始终表示已经连续提交的前缀。因此，重连后的重放从稳定状态之后开始，重复事件由客户端去重集合过滤。pending 的作用不是模拟 TCP 乱序交付，而是模拟应用层提交管线中的暂存和连续前缀提交。
+
+\begin{algorithm}[htbp]
+\caption{客户端事件提交与 ACK 生成}
+\label{alg:client-ack}
+\begin{algorithmic}[1]
+\Require 到达事件 $e$，事件序号 $\mathit{seq}(e)$
+\Require 当前状态 $(\mathit{last\_seen\_seq}, \mathit{committed\_seq}, \mathit{pending}, \mathit{delivered})$
+\Ensure 更新后的连续提交序号与 ACK 消息
+\State $last\_seen\_seq \gets \max(last\_seen\_seq, seq(e))$
+\If{$seq(e) \in delivered$}
+    \State 生成 ACK，其中 $ack\_seq=seq(e)$，$\mathit{committed\_seq}$ 保持不变
+    \State \Return
+\EndIf
+\State 将 $e$ 写入 $pending[seq(e)]$
+\While{$pending$ 中存在序号为 $committed\_seq+1$ 的事件}
+    \State $x \gets pending[committed\_seq+1]$
+    \State 将 $x$ 追加到最终输出状态
+    \State 将 $committed\_seq+1$ 加入 $delivered$
+    \State 从 $pending$ 中删除 $x$
+    \State $committed\_seq \gets committed\_seq+1$
+\EndWhile
+\State 生成 ACK，其中 $ack\_seq=seq(e)$，并携带当前 $\mathit{committed\_seq}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{机制不变式}
+
+上述算法维持三个不变式。第一，客户端的 $\mathit{committed\_seq}$ 单调不减，且只有序号 $1$ 到 $\mathit{committed\_seq}$ 的事件均已提交后才会推进。第二，代理层的 $\mathit{proxy\_committed\_seq}$ 只来自已收到的 ACK，不使用客户端单方面观察到的最大序号。第三，optimized 的重放起点不超过客户端和代理共同确认的连续提交进度。因此，该机制允许重复重放已提交或已观察到的事件，但不允许越过尚未连续提交的缺口。
+
+用集合表示，客户端提交状态始终满足：
+\[
+\{1,2,\ldots,committed\_seq\}\subseteq delivered.
+\]
+重连时 optimized 的恢复点满足：
+\[
+resume\_from=\min(\mathit{client\_committed\_seq},\mathit{proxy\_committed\_seq}).
+\]
+因此，当 $last\_seen\_seq>committed\_seq$ 时，optimized 不会使用 $\mathit{last\_seen\_seq}$ 作为恢复点。该保守策略是本文机制区别于 responses\_like 模式的关键。
+
+\section{实现与实验设置}
+
+原型系统使用 Rust 实现，异步运行时采用 Tokio。服务端、代理和客户端分别作为独立二进制程序运行，基准测试程序为每个用例启动三类进程并收集客户端指标。传输层使用 TCP，消息采用 JSON Lines 编码并通过 LineCodec 实现按行切分与边界对齐。
+
+故障注入由代理层完成。各种实验扰动包括延迟抖动、批量缓冲、物理断线、空闲超时、重复事件、拆包合包，以及应用消息层的提交缺口构造。需要说明的是，TCP 本身保证单连接字节流的有序交付；因此，本文实验中的提交缺口并不表示底层 IP 包乱序后被客户端应用层直接乱序读取。reorder\_window\_size 用于在代理层或客户端提交模型上构造应用层处理顺序与稳定提交顺序之间的分离，即较高序号事件已经被观察，而较低序号事件尚未进入连续提交前缀。split\_packet 和 merge\_window\_ms 仅用于测试 JSON Lines 边界处理和发送节奏变化，不表示 TCP 破坏字节流顺序。重复与抖动使用基于 seed、序号和用途字段的确定性随机值生成，同一配置在多次运行中保持相同扰动位置。表~\ref{tab:scenario} 列出本次实验使用的场景。
+
+\begin{table}[htbp]
+\centering
+\caption{实验场景与关键配置}
+\label{tab:scenario}
+\begin{tabularx}{\textwidth}{p{3.1cm}Y}
+\toprule
+场景 & 关键配置与含义 \\
+\midrule
+normal & 无延迟、无断线、无重复，用于记录无故障基线。 \\
+buffering & 代理层设置 \texttt{buffer\_ms=500}、\texttt{buffer\_bytes=4096}，模拟批量缓冲发送。 \\
+disconnect & 设置 \texttt{delay\_ms=50}、\texttt{jitter\_ms=30}、\texttt{disconnect\_after\_seq=8}，模拟顺序传输中的连接断开。 \\
+idle\_timeout & 设置 \texttt{idle\_timeout\_ms=2000}，服务端在第 8 个序号后暂停 2500 ms，模拟空闲超时。 \\
+split\_merge & 设置 \texttt{delay\_ms=10}、\texttt{jitter\_ms=10}、\texttt{duplicate\_rate=0.1}、\texttt{split\_packet=true}、\texttt{merge\_window\_ms=50}，模拟拆包、合包和重复事件。 \\
+\ood & 设置 \texttt{reorder\_window\_size=2}、\texttt{disconnect\_after\_seq=4}，模拟应用层提交缺口后断线：客户端已观察到较高序号事件，但较低序号事件尚未进入连续提交前缀。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\FloatBarrier
+
+基准测试输入来自 \texttt{data/long\_answer.txt}。服务端按 12 个字符切分文本，每 35 ms 发送一个分块，预期数据事件数为 156。基准测试覆盖 6 类场景与 3 种模式，每个组合重复运行 40 次，累计生成 720 条测试样本以进行统计分析。测试指标分为三组：时间指标包括首次分块时间（\texttt{ttft\_ms}）、总耗时（\texttt{total\_time\_ms}）和分块间隔 p95；可靠性指标包括最终内容一致率、事件丢失数、重复数和重连次数；控制开销指标包括 ACK 发送数量、AckReceipt 样本数、未回执 ACK 数、回执覆盖率，以及 ACK 回执等待时间的平均值、p50、p95 和最大值。
+
+\section{实验结果}
+
+本节报告不同故障条件下三种恢复策略的实验结果。实验目的不是比较理想网络下的极限吞吐量，而是判断恢复点选择是否影响最终内容一致性。baseline 代表无事件级恢复能力的普通流式传输，responses\_like 代表仅依赖最大已见序号的 cursor 续传，optimized 代表基于连续提交序号和 ACK 的保守重放策略。因此，本节优先分析正确性指标，再讨论耗时和 ACK 开销。
+
+评估围绕五个问题展开：baseline 在异常断线下能否恢复；responses\_like 在顺序断线和提交缺口后断线下是否表现一致；optimized 能否补齐未稳定提交的缺口事件；逐事件 ACK 会带来多大控制开销；ACK 回执等待在不同故障模型下呈现何种分布。实验覆盖 normal、buffering、disconnect、idle\_timeout、split\_merge 和 commit\_gap\_disconnect 六类场景。
+
+\subsection{最终内容一致性}
+
+表~\ref{tab:correctness} 汇总最终内容一致率、平均丢失事件数、平均重复事件数和平均重连次数。baseline 在 normal、buffering 和 split\_merge 场景中能够完成输出，在 disconnect、idle\_timeout 和 commit\_gap\_disconnect 场景中失败。responses\_like 在顺序断线和空闲超时中恢复成功，在提交缺口后断线场景中失败。optimized 在所有场景中保持最终内容一致。
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{0.95}
+\caption{各场景下的正确性指标（每组 40 次）}
+\label{tab:correctness}
+\begin{tabular}{p{3.0cm}p{2.3cm}rrrr}
+\toprule
+场景 & 模式 & 一致率 & 平均丢失 & 平均重复 & 平均重连 \\
+\midrule
+normal & baseline & 100\% & 0 & 0 & 0 \\
+normal & responses\_like & 100\% & 0 & 0 & 0 \\
+normal & optimized & 100\% & 0 & 0 & 0 \\
+\midrule
+buffering & baseline & 100\% & 0 & 0 & 0 \\
+buffering & responses\_like & 100\% & 0 & 0 & 0 \\
+buffering & optimized & 100\% & 0 & 0 & 0 \\
+\midrule
+disconnect & baseline & 0\% & 148 & 0 & 0 \\
+disconnect & responses\_like & 100\% & 0 & 0 & 1 \\
+disconnect & optimized & 100\% & 0 & 0 & 1 \\
+\midrule
+idle\_timeout & baseline & 0\% & 148 & 0 & 0 \\
+idle\_timeout & responses\_like & 100\% & 0 & 0 & 1 \\
+idle\_timeout & optimized & 100\% & 0 & 0 & 1 \\
+\midrule
+split\_merge & baseline & 100\% & 0 & 16 & 0 \\
+split\_merge & responses\_like & 100\% & 0 & 16 & 0 \\
+split\_merge & optimized & 100\% & 0 & 16 & 0 \\
+\midrule
+\ood & baseline & 0\% & 153 & 0 & 0 \\
+\ood & responses\_like & 0\% & 1 & 0 & 1 \\
+\ood & optimized & 100\% & 0 & 1 & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\FloatBarrier
+
+disconnect 和 idle\_timeout 场景下，事件仍按序到达，客户端接收状态与提交状态没有分离。因此，仅使用最大已见序号续传也能恢复完整数据，responses\_like 和 optimized 的最终内容一致率均为 100\%。这表明，ACK 机制的主要价值不在顺序断线，而在提交缺口、“已观察但未提交即断线”等场景。
+
+commit\_gap\_disconnect 用于检验客户端接收进度与稳定提交进度分离时的恢复点选择。该场景不模拟 TCP 字节流乱序，而是在应用消息层构造提交缺口：客户端已经观察到较高序号事件，但较低序号事件尚未进入连续提交前缀，随后连接中断。responses\_like 虽然完成 1 次重连，但最终内容一致率为 0\%，平均丢失事件数为 1.0，原因是最大已见序号已经越过缺口，重连后从该序号之后续传会跳过尚未提交的低序号事件。optimized 的最终内容一致率为 100\%，平均丢失事件数为 0.0，平均重复事件数为 1.0。其重放起点由连续提交序号确定，因此缺口事件会被重新发送；重复事件由客户端按序号去重。可见，提交缺口后断线场景中的最大已见序号不能等同于稳定提交进度。
+
+\subsection{控制开销与时间指标}
+
+本文将 ACK 回执等待时间定义为客户端发送 Ack 到收到代理层 AckReceipt 的时间差，用于衡量当前实现中 ACK 控制回执在端到端路径上的等待。该指标不等同于底层物理网络 RTT，也不表示单纯的代理处理时延。代理层收到 ACK 后直接生成 AckReceipt，但 AckReceipt 仍需经过代理下游发送路径返回客户端，因此该指标会受到代理层缓冲、下游发送队列、重连等待、拆包合包和客户端读取节奏影响。本文仅将其作为控制回执路径的实验观测指标。
+
+表~\ref{tab:overhead} 列出每种模式的平均总耗时和平均 ACK 数量。baseline 与 responses\_like 不发送 ACK，因此 ACK 数为 0。optimized 在每个数据事件后发送 ACK，normal、buffering、disconnect 和 idle\_timeout 场景的平均 ACK 数均为 156；split\_merge 场景因重复事件到达，平均 ACK 数为 172；commit\_gap\_disconnect 场景因保守重放产生 157 个 ACK。
+
+\FloatBarrier
+\begin{table}[htbp]
+\centering
+\small
+\caption{各场景下的总耗时与 ACK 数量（每组 40 次）}
+\label{tab:overhead}
+\begin{tabular}{p{3.2cm}p{2.4cm}rr}
+\toprule
+场景 & 模式 & 平均总耗时/ms & 平均 ACK 数 \\
+\midrule
+normal & baseline & 5773.6 & 0 \\
+normal & responses\_like & 5774.4 & 0 \\
+normal & optimized & 5771.3 & 156 \\
+\midrule
+buffering & baseline & 5768.8 & 0 \\
+buffering & responses\_like & 5810.5 & 0 \\
+buffering & optimized & 5889.0 & 156 \\
+\midrule
+disconnect & baseline & 534.4 & 0 \\
+disconnect & responses\_like & 10766.0 & 0 \\
+disconnect & optimized & 15339.0 & 156 \\
+\midrule
+idle\_timeout & baseline & 2271.0 & 0 \\
+idle\_timeout & responses\_like & 8393.5 & 0 \\
+idle\_timeout & optimized & 8333.4 & 156 \\
+\midrule
+split\_merge & baseline & 11560.0 & 0 \\
+split\_merge & responses\_like & 11631.8 & 0 \\
+split\_merge & optimized & 17110.9 & 172 \\
+\midrule
+\ood & baseline & 113.9 & 0 \\
+\ood & responses\_like & 5775.3 & 0 \\
+\ood & optimized & 5819.0 & 157 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\FloatBarrier
+
+由于 ACK 回执等待只对客户端实际收到 AckReceipt 的样本计算，单独报告平均值容易掩盖样本覆盖差异。因此，表~\ref{tab:ack-receipt-dist} 仅针对 optimized 模式列出 AckReceipt 样本数、未回执 ACK 数、回执覆盖率以及回执等待时间的分布。
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{optimized 模式下的 ACK 回执等待分布（每组 40 次）}
+\label{tab:ack-receipt-dist}
+\setlength{\tabcolsep}{2pt}
+\renewcommand{\arraystretch}{0.95}
+\footnotesize
+\begin{tabular}{p{2.2cm}rrrrrrrr}
+\toprule
+场景 & 平均 ACK 数 & 平均回执样本数 & 平均未回执 ACK 数 & 覆盖率 & 平均/ms & p50/ms & p95/ms & max/ms \\
+\midrule
+normal & 156 & 156 & 0 & 1.000 & 1.0 & 1.0 & 1.0 & 1.0 \\
+buffering & 156 & 149 & 7 & 0.955 & 439.0 & 415.3 & 530.8 & 531.1 \\
+disconnect & 156 & 55 & 101 & 0.353 & 4730.6 & 4693.9 & 8942.6 & 9258.2 \\
+idle\_timeout & 156 & 156 & 0 & 1.000 & 1.0 & 1.0 & 1.0 & 1.1 \\
+split\_merge & 172 & 59.9 & 112.1 & 0.348 & 5744.8 & 5832.8 & 10531.7 & 11235.6 \\
+\ood & 157 & 156 & 1 & 0.994 & 1.0 & 1.0 & 1.0 & 1.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\FloatBarrier
+
+normal、idle\_timeout 和 commit\_gap\_disconnect 中，ACK 回执等待接近本地回环基线，说明重连本身并不必然导致高回执等待。buffering 中，平均回执等待为 439.0 ms，p95 为 530.8 ms，符合批量缓冲对回执返回节奏的影响。disconnect 中，平均回执等待为 4730.6 ms，p95 为 8942.6 ms，且回执覆盖率仅为 0.353；split\_merge 中，平均回执等待为 5744.8 ms，p95 为 10531.7 ms，回执覆盖率为 0.348。这说明在带有逐消息延迟、抖动、断线、拆包合包或重复事件的复杂故障模型下，AckReceipt 可能在下游发送队列中积压，或在客户端结束前未能全部返回。
+
+因此，disconnect 和 split\_merge 中较高的回执等待不能被视作底层网络 RTT 增大，也不能被归因为代理层处理 ACK 本身需要数秒。它反映的是当前原型中控制回执与数据事件共用下游发送路径后形成的端到端观测等待。该结果说明逐事件 ACK 的控制路径在复杂故障下存在明显开销，后续需要评估批量 ACK、时间窗口 ACK 或独立控制通道等优化方案。
+\subsection{分块间隔与完成情况}
+
+全部成功完成的场景均观察到完成事件，最终内容通过校验。normal 场景的平均 p95 分块间隔约为 39 ms，与服务端 35 ms 发送间隔接近。buffering 场景的 baseline 与 responses\_like 平均 p95 分块间隔约为 527 ms，符合 500 ms 缓冲设置；optimized 的该值为 413.2 ms，说明引入 ACK 后，客户端观测到的事件节奏与无 ACK 模式不同。由于当前统计没有分离数据事件发送延迟、控制回执延迟和客户端读取队列等待，本文不进一步判断该差异的唯一来源。split\_merge 场景中 optimized 的 p95 分块间隔为 220.6 ms，高于另外两种模式约 80.8 ms 的水平。该结果说明，在复杂网络扰动下，optimized 的数据事件处理和控制事件处理会共同影响客户端观测到的分块间隔。后续实验还需要进一步区分代理收到 ACK 的时间、AckReceipt 进入下游队列的时间和客户端读取 AckReceipt 的时间，以分离代理处理时延、下游队列等待和客户端读取等待。
+
+\section{实验有效性分析}
+
+本节从内部有效性和外部有效性两个方面说明实验结论的适用边界。
+
+\subsection{内部有效性}
+
+实验内部有效性主要涉及三种模式在相同故障模型下的可比性。本文使用确定性故障注入（基于 seed 的重复与抖动），同一配置在多次运行中保持相同扰动位置，因此三种模式之间的正确性差异可以归因于恢复策略，而非故障模式的随机变化。实验环境的简化（模拟服务端、内存存储）不影响三种模式之间的对比，但限制机制在真实系统中的适用性评估。
+
+此外，commit\_gap\_disconnect 是一种机制验证型故障注入场景。它并不声称 TCP 或 HTTP/3 单流会向应用层乱序交付事件，而是人为构造客户端接收进度与稳定提交进度分离的状态，用于检验恢复点选择是否会影响最终内容一致性。因此，该场景的作用是验证 committed\_seq 作为恢复基准点的必要性，而不是估计真实网络中该状态出现的频率。
+
+\subsection{外部有效性}
+
+外部有效性涉及实验结论向其他环境的外推范围。首先，服务端基于固定文本文件和固定发送间隔，与真实 OpenAI Responses SDK 调用在模型生成时间、平台调度和外部网络波动方面存在差异。引入真实 SDK 更适合作为后续兼容性验证，而不是当前原型的必要前提。模拟服务端和代理层可以稳定控制事件序号、断线位置和提交缺口构造，便于复现实验，但这种机制验证型设置不能直接代表真实客户端中提交缺口出现的频率。其次，网络环境为本地回环加确定性故障注入，未覆盖公网延迟、NAT、TLS 和服务进程稳定性等问题。再次，实验仅覆盖单客户端单流，不包含多用户并发和权限校验。上述因素限制了结论的外推范围，但不影响本文对恢复点选择问题的原型验证。本地可复现的控制变量实验更适合初步评估——它便于固定故障条件，并比较三种恢复策略的差异。
+
+对于仅将文本 delta 同步追加到内存字符串并立即渲染的简单客户端，last\_seen\_seq 与 committed\_seq 通常近似同步，本文机制带来的可靠性收益有限。本文结论更适用于存在异步持久化、状态恢复、多事件类型合并、工具调用状态维护或多消费者处理管线的 AI 客户端。HTTP/3/QUIC 的单个 stream 同样提供按流有序的字节流交付，因此本文也不把 HTTP/3 单响应体视为应用层乱序来源。若未来 AI 响应被拆分到多个 QUIC stream 或多个并发请求中传输，不同通道之间的应用层合并顺序可能需要额外建模，但这属于本文机制的潜在扩展，而非当前实验结论的前提。
+
+\section{讨论}
+
+实验结果表明，AI 流式响应的续传难点不只是恢复通道是否存在，更在于恢复点能否反映客户端的稳定提交状态。顺序断线时，responses\_like 和 optimized 的内容一致率均为 100\%；若接收状态与提交状态同步，ACK 不会带来额外可靠性收益。提交缺口后断线时，responses\_like 固定丢失一个事件，而 optimized 仍保持内容一致，说明最大已见序号与连续提交序号的分离会直接影响最终输出。
+
+optimized 的优势来自保守重放。重连时，代理以客户端已提交且代理已确认的序号作为起点；这样可能带来冗余重放，但不会越过未提交缺口。重复事件由客户端按序号去重。该策略更适合异步处理链路较长、UI 渲染或状态提交与网络读取不同步、需要本地持久化恢复、工具调用状态合并或代理层重放的场景。对于严格顺序、接收即提交且网络稳定的简单客户端，responses\_like 已能满足基本续传需求，ACK 只会增加控制消息。
+
+时间指标说明，optimized 的正确性收益需要付出控制开销。normal、idle\_timeout 和 commit\_gap\_disconnect 中，ACK 回执等待接近本地基线；buffering、disconnect 和 split\_merge 中，回执等待显著升高，且 disconnect 与 split\_merge 的回执覆盖率较低。这说明控制回执会受到下游发送队列、缓冲、重连、重复事件和客户端结束时机影响。该指标不应被视作底层网络 RTT，也不表示代理层处理 ACK 本身需要数秒。因此，optimized 不是“吞吐优化方案”，而是“正确性优先”的鲁棒恢复策略。它通过额外控制消息和异常场景下的控制路径等待，换取更强的一致性保障，并降低事件丢失风险。
+
+实验结果可归纳为三点。第一，普通流式传输缺少事件级恢复能力，baseline 在三个异常断线场景中的最终内容一致率均为 0\%。第二，最大已见序号适合顺序断线恢复，但不能准确表示客户端稳定提交进度，因此 responses\_like 在顺序断线场景中成功，在提交缺口后断线场景中失败。第三，连续提交序号能够通过保守重放避免跳过缺口事件，optimized 在六个场景中均保持最终内容一致。上述结论仍受原型环境限制：实验只覆盖本地模拟的单客户端场景，未检验真实公网、多客户端并发、生产级代理缓存和真实客户端持久化链路；逐事件 ACK 虽能提高提交缺口场景下的一致性，但控制开销较高，后续可进一步评估批量确认、时间窗口确认或独立控制通道。
+
+\section{结论}
+
+本文针对 AI 流式响应中的断线恢复问题，实现了基于 ACK 与连续提交序号的 AI-Stream-Proxy 原型。原型在模拟 AI 服务端与客户端之间设置代理层，用于事件编号、故障注入、重放缓存、ACK 记录和重复抑制。实验比较了 baseline、responses\_like 和 optimized 在六类场景下的正确性与开销。
+
+720 条实验记录显示，本文设定的故障模型中，baseline 无法处理顺序断线、空闲超时和提交缺口后断线；responses\_like 能处理顺序断线和空闲超时，但会在提交缺口后断线中因最大已见序号越过未稳定提交的事件而失败；optimized 在六类场景中均保持最终内容一致。由此可见，当客户端接收状态与稳定提交状态可能分离时，连续提交序号更适合作为续传恢复点。该结论基于模拟测试床和确定性故障注入模型，仍需在真实公网、多客户端并发和真实客户端持久化链路中验证。机制代价包括每条数据事件对应一条 ACK 控制消息，以及复杂故障场景下控制回执等待时间增加。本文中的 ACK 回执等待表示客户端发送 ACK 到收到代理层 AckReceipt 的端到端等待，不等同于底层网络 RTT；disconnect 和 split\_merge 中较高的回执等待与较低的回执覆盖率表明，逐事件 ACK 在复杂故障条件下仍需通过批量确认、时间窗口确认或独立控制通道进一步优化。
+
+本文仍属于原型验证。后续可将代理层接入真实 Responses API，补充多客户端并发实验，增加 ReplayStore 的持久化和过期回收机制，并在真实前端或桌面客户端中引入本地持久化、状态 reducer 和恢复流程，以检验 last\_seen\_seq 与 committed\_seq 分离在实际工程中的出现条件。同时，可将 ACK 从逐事件确认扩展为批量确认或时间窗口确认，以降低控制开销并检验机制在真实 AI 客户端中的适用性。
+
+\clearpage
+\printbibliography
+
+\end{document}

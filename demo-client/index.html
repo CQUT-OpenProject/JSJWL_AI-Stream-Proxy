@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ai-stream-proxy demo</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="topbar">
+        <div>
+          <h1>Demo Client</h1>
+          <p>对比不同流式协议在同一中间层参数下的响应速度和一致性。</p>
+        </div>
+        <div class="actions">
+          <button id="settingsBtn" type="button" class="secondary">中间层参数</button>
+          <button id="startBtn" type="button">开始对比</button>
+          <button id="stopBtn" type="button" disabled>停止</button>
+        </div>
+      </header>
+
+      <section class="modebar" aria-label="协议选择">
+        <div class="task-toggle" role="group" aria-label="任务模式">
+          <button id="chatTaskBtn" type="button" class="seg active" data-task="chat">对话</button>
+          <button id="imageTaskBtn" type="button" class="seg" data-task="image">生图片</button>
+        </div>
+        <label>
+          左栏协议
+          <select id="leftMode">
+            <option value="baseline">baseline</option>
+            <option value="responses_like" selected>responses_like</option>
+            <option value="optimized">optimized</option>
+          </select>
+        </label>
+        <label>
+          右栏协议
+          <select id="rightMode">
+            <option value="baseline">baseline</option>
+            <option value="responses_like">responses_like</option>
+            <option value="optimized" selected>optimized</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="columns">
+        <article class="panel" data-side="left">
+          <header>
+            <h2 id="leftTitle">responses_like</h2>
+            <span id="leftStatus">idle</span>
+          </header>
+          <div id="leftMetrics" class="metrics"></div>
+          <pre id="leftOutput" class="output"></pre>
+          <div id="leftImageOutput" class="image-output hidden">
+            <div class="image-stage">
+              <img id="leftImagePreview" alt="左栏生成图片" />
+            </div>
+            <div id="leftImageInfo" class="image-info">等待图片事件</div>
+          </div>
+        </article>
+        <article class="panel" data-side="right">
+          <header>
+            <h2 id="rightTitle">optimized</h2>
+            <span id="rightStatus">idle</span>
+          </header>
+          <div id="rightMetrics" class="metrics"></div>
+          <pre id="rightOutput" class="output"></pre>
+          <div id="rightImageOutput" class="image-output hidden">
+            <div class="image-stage">
+              <img id="rightImagePreview" alt="右栏生成图片" />
+            </div>
+            <div id="rightImageInfo" class="image-info">等待图片事件</div>
+          </div>
+        </article>
+      </section>
+
+      <dialog id="settingsDialog" class="settings-dialog">
+        <form method="dialog">
+          <header>
+            <h2>中间层代理/网络仿真网关</h2>
+            <button id="closeSettingsBtn" type="button" class="icon">×</button>
+          </header>
+          <section class="controls" aria-label="中间层参数">
+            <label>
+              <span>延迟 delay_ms</span>
+              <input id="delay_ms" type="number" min="0" value="80" />
+            </label>
+            <label>
+              <span>抖动 jitter_ms</span>
+              <input id="jitter_ms" type="number" min="0" value="40" />
+            </label>
+            <label>
+              <span>缓冲间隔 buffer_ms</span>
+              <input id="buffer_ms" type="number" min="0" value="300" />
+            </label>
+            <label>
+              <span>缓冲字节数 buffer_bytes</span>
+              <input id="buffer_bytes" type="number" min="0" value="2048" />
+            </label>
+            <label>
+              <span>带宽限制 bandwidth_bytes_per_sec</span>
+              <input id="bandwidth_bytes_per_sec" type="number" min="0" value="262144" />
+            </label>
+            <label>
+              <span>断线序号 disconnect_after_seq</span>
+              <input id="disconnect_after_seq" type="number" min="0" value="8" />
+            </label>
+            <label>
+              <span>空闲超时 idle_timeout_ms</span>
+              <input id="idle_timeout_ms" type="number" min="0" placeholder="null" />
+            </label>
+            <label>
+              <span>重复概率 duplicate_rate</span>
+              <input id="duplicate_rate" type="number" min="0" max="1" step="0.01" value="0.08" />
+            </label>
+            <label>
+              <span>合包窗口 merge_window_ms</span>
+              <input id="merge_window_ms" type="number" min="0" value="40" />
+            </label>
+            <label>
+              <span>心跳间隔 heartbeat_interval_ms</span>
+              <input id="heartbeat_interval_ms" type="number" min="0" value="1000" />
+            </label>
+            <label>
+              <span>随机种子 seed</span>
+              <input id="seed" type="number" min="0" value="20260522" placeholder="null" />
+            </label>
+            <label class="check">
+              <input id="split_packet" type="checkbox" checked />
+              <span>拆包 split_packet</span>
+            </label>
+          </section>
+          <footer>
+            <button id="resetNetworkBtn" type="button" class="secondary">恢复默认值</button>
+            <button id="applySettingsBtn" type="button">应用</button>
+          </footer>
+        </form>
+      </dialog>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
